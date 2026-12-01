@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Becak Rush — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #101418; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; font-family: monospace; }
+  #wrap { position: relative; width: min(100vw, 56.25vh); aspect-ratio: 9 / 16; }
+  canvas { display: block; width: 100%; height: 100%; background: #2b2b2b; }
+  #hint {
+    position: absolute; left: 0; right: 0; bottom: 10px; text-align: center;
+    color: #fff; font-size: 14px; text-shadow: 0 1px 3px #000; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="540" height="960"></canvas>
+  <div id="hint">Arrow keys to steer &middot; pick up passengers &middot; dodge the cars</div>
+</div>
+<script>
+"use strict";
+// Becak Rush — steer a becak through Jakarta traffic.
+// One HTML file, canvas, vanilla JS, no libraries, no network.
+// Deterministic: every spawn uses a seeded PRNG (mulberry32, seed 20261201),
+// so the same run always plays the same way. ?demo=1 runs a simple autopilot.
+
+var SEED = 20261201;
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+var rand = mulberry32(SEED);
+
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+var W = 540, H = 960;
+
+// Road: three lanes, Jakarta street.
+var ROAD_X = 70, ROAD_W = 400;
+var LANES = [ROAD_X + 66, ROAD_X + 200, ROAD_X + 334];
+
+var state = "play"; // play | over
+var score = 0, picked = 0, dist = 0, speed = 4.2, tick = 0;
+var keys = {};
+
+// The becak: a pedicab — driver pedalling, passenger bench behind.
+var becak = { x: LANES[1], y: H - 190, w: 74, h: 96, vx: 0, vy: 0 };
+
+var cars = [];       // {x, y, w, h, v, color, kind}
+var passengers = []; // {x, y, bob, color}
+var coins = [];      // {x, y} small bonus pickups
+var spawnCarIn = 70, spawnPaxIn = 55, spawnCoinIn = 120;
+
+var CAR_COLORS = ["#e74c3c", "#3498db", "#f1c40f", "#9b59b6", "#1abc9c", "#e67e22"];
+var PAX_COLORS = ["#ff6b9d", "#4ecdc4", "#ffe66d", "#a78bfa", "#ff9f43"];
+
+function spawnCar() {
+  var lane = Math.floor(rand() * 3);
+  var kind = rand() < 0.22 ? "truck" : "car";
+  cars.push({
+    x: LANES[lane],
+    y: -140,
+    w: 76,
+    h: kind === "truck" ? 150 : 104,
+    v: 2.4 + rand() * 1.8,
+    color: CAR_COLORS[Math.floor(rand() * CAR_COLORS.length)],
+    kind: kind
+  });
+}
+
+function spawnPassenger() {
+  var side = rand() < 0.5 ? -1 : 1;
+  passengers.push({
+    x: side < 0 ? ROAD_X - 26 : ROAD_X + ROAD_W + 26,
+    y: -60,
+    bob: rand() * 6.28,
+    color: PAX_COLORS[Math.floor(rand() * PAX_COLORS.length)]
+  });
+}
+
+function spawnCoin() {
+  coins.push({ x: LANES[Math.floor(rand() * 3)], y: -40 });
+}
+
+function rectHit(a, b) {
+  return Math.abs(a.x - b.x) * 2 < (a.w + b.w) && Math.abs(a.y - b.y) * 2 < (a.h + b.h);
+}
+
+function update() {
+  tick++;
+  dist += speed;
+  speed = Math.min(7.5, 4.2 + dist / 9000);
+
+  // Steering: arrow keys, smooth acceleration.
+  var ax = 0, ay = 0;
+  if (keys["ArrowLeft"]) ax -= 1;
+  if (keys["ArrowRight"]) ax += 1;
+  if (keys["ArrowUp"]) ay -= 1;
+  if (keys["ArrowDown"]) ay += 1;
+
+  if (demo) {
+    // Deterministic autopilot: hold the bottom of the road, slide sideways
+    // toward a passenger only when one is close, and always dodge first.
+    var target = becak.x, ty = H - 190;
+    var threat = null, threatGap = 1e9;
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      var gap = becak.y - c.y;
+      if (gap > -40 && gap < 360 && Math.abs(c.x - becak.x) < 120 && gap < threatGap) {
+        threat = c; threatGap = gap;
+      }
+    }
+    if (threat) {
+      // Steer to the side with more room; prefer a lane centre.
+      var leftRoom = threat.x - ROAD_X;
+      var rightRoom = ROAD_X + ROAD_W - threat.x;
+      var dodgeX = leftRoom > rightRoom ? threat.x - 170 : threat.x + 170;
+      target = Math.max(ROAD_X + 24, Math.min(ROAD_X + ROAD_W - 24, dodgeX));
+    } else if (passengers.length) {
+      var p = passengers[0];
+      if (Math.abs(p.y - becak.y) < 320) {
+        target = p.x < ROAD_X ? ROAD_X + 24 : (p.x > ROAD_X + ROAD_W ? ROAD_X + ROAD_W - 24 : p.x);
+      }
+    }
+    ax = target > becak.x + 6 ? 1 : (target < becak.x - 6 ? -1 : 0);
+    ay = ty > becak.y + 30 ? 1 : (ty < becak.y - 30 ? -1 : 0);
+  }
+
+  becak.vx += ax * 0.9;
+  becak.vy += ay * 0.7;
+  becak.vx *= 0.86;
+  becak.vy *= 0.86;
+  becak.x += becak.vx;
+  becak.y += becak.vy;
+  becak.x = Math.max(ROAD_X + 20, Math.min(ROAD_X + ROAD_W - 20, becak.x));
+  becak.y = Math.max(120, Math.min(H - 110, becak.y));
+
+  // Spawns.
+  if (--spawnCarIn <= 0) { spawnCar(); spawnCarIn = 46 + Math.floor(rand() * 40); }
+  if (--spawnPaxIn <= 0) { spawnPassenger(); spawnPaxIn = 150 + Math.floor(rand() * 120); }
+  if (--spawnCoinIn <= 0) { spawnCoin(); spawnCoinIn = 240 + Math.floor(rand() * 160); }
+
+  // Cars drive down; passengers wait at the kerb and drift down with the road.
+  for (var j = cars.length - 1; j >= 0; j--) {
+    cars[j].y += cars[j].v + speed * 0.55;
+    if (cars[j].y > H + 160) cars.splice(j, 1);
+  }
+  for (var k = passengers.length - 1; k >= 0; k--) {
+    passengers[k].y += speed * 0.55;
+    passengers[k].bob += 0.12;
+    if (passengers[k].y > H + 80) passengers.splice(k, 1);
+  }
+  for (var m = coins.length - 1; m >= 0; m--) {
+    coins[m].y += speed * 0.8;
+    if (coins[m].y > H + 40) coins.splice(m, 1);
+  }
+
+  // Collisions.
+  for (var n = 0; n < cars.length; n++) {
+    if (rectHit(becak, cars[n])) { state = "over"; return; }
+  }
+  for (var q = passengers.length - 1; q >= 0; q--) {
+    var pp = { x: passengers[q].x, y: passengers[q].y, w: 40, h: 40 };
+    if (rectHit(becak, pp)) {
+      passengers.splice(q, 1);
+      picked++;
+      score += 10;
+      flash = 12;
+    }
+  }
+  for (var r = coins.length - 1; r >= 0; r--) {
+    var cc = { x: coins[r].x, y: coins[r].y, w: 30, h: 30 };
+    if (rectHit(becak, cc)) {
+      coins.splice(r, 1);
+      score += 5;
+      flash = 8;
+    }
+  }
+  score += 0; // score only moves on pickups; distance is shown separately.
+}
+
+var flash = 0;
+
+function drawRoad() {
+  // Pavement and buildings.
+  ctx.fillStyle = "#3d7a4a";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#8a6f4d";
+  ctx.fillRect(0, 0, ROAD_X - 14, H);
+  ctx.fillRect(ROAD_X + ROAD_W + 14, 0, W - ROAD_X - ROAD_W - 14, H);
+  // Kerbs.
+  ctx.fillStyle = "#d8d8d8";
+  ctx.fillRect(ROAD_X - 14, 0, 14, H);
+  ctx.fillRect(ROAD_X + ROAD_W, 0, 14, H);
+  // Asphalt.
+  ctx.fillStyle = "#41454c";
+  ctx.fillRect(ROAD_X, 0, ROAD_W, H);
+  // Lane dashes scrolling with the road.
+  ctx.fillStyle = "#f5f5f5";
+  var off = (dist * 1.0) % 90;
+  for (var y = -90 + off; y < H; y += 90) {
+    ctx.fillRect(ROAD_X + 132, y, 6, 44);
+    ctx.fillRect(ROAD_X + 262, y, 6, 44);
+  }
+  // Edge lines.
+  ctx.fillStyle = "#f1c40f";
+  ctx.fillRect(ROAD_X + 8, 0, 4, H);
+  ctx.fillRect(ROAD_X + ROAD_W - 12, 0, 4, H);
+}
+
+function drawCar(c) {
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillRect(-c.w / 2 + 4, -c.h / 2 + 6, c.w, c.h);
+  ctx.fillStyle = c.color;
+  roundRect(-c.w / 2, -c.h / 2, c.w, c.h, 12);
+  ctx.fill();
+  ctx.fillStyle = "#222";
+  roundRect(-c.w / 2 + 8, -c.h / 2 + 14, c.w - 16, 22, 6); ctx.fill();
+  roundRect(-c.w / 2 + 8, c.h / 2 - 34, c.w - 16, 20, 6); ctx.fill();
+  ctx.fillStyle = "#ffe9a8";
+  ctx.fillRect(-c.w / 2 + 6, c.h / 2 - 6, 12, 5);
+  ctx.fillRect(c.w / 2 - 18, c.h / 2 - 6, 12, 5);
+  ctx.restore();
+}
+
+function drawPassenger(p) {
+  ctx.save();
+  ctx.translate(p.x, p.y + Math.sin(p.bob) * 3);
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.beginPath(); ctx.ellipse(0, 26, 14, 5, 0, 0, 6.29); ctx.fill();
+  // Little waving person.
+  ctx.fillStyle = p.color;
+  ctx.beginPath(); ctx.arc(0, 0, 11, 0, 6.29); ctx.fill();
+  ctx.fillRect(-9, 10, 18, 20);
+  ctx.strokeStyle = p.color; ctx.lineWidth = 4; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(9, 14); ctx.lineTo(20, 2); ctx.stroke();
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 13px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("!", 0, -16);
+  ctx.restore();
+}
+
+function drawCoin(c) {
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.fillStyle = "#ffd700";
+  ctx.beginPath(); ctx.arc(0, 0, 13, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#b8860b";
+  ctx.font = "bold 15px monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("5", 0, 1);
+  ctx.restore();
+}
+
+function drawBecak() {
+  ctx.save();
+  ctx.translate(becak.x, becak.y);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.beginPath(); ctx.ellipse(0, 46, 34, 9, 0, 0, 6.29); ctx.fill();
+  // Wheels.
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(-24, 30, 16, 0, 6.29); ctx.stroke();
+  ctx.beginPath(); ctx.arc(24, 30, 16, 0, 6.29); ctx.stroke();
+  // Passenger bench (the becak's sidecar seat) — bright teal canopy.
+  ctx.fillStyle = "#17c3d4";
+  roundRect(-34, -34, 68, 44, 10); ctx.fill();
+  ctx.fillStyle = "#0ea6b5";
+  roundRect(-34, -44, 68, 16, 8); ctx.fill();
+  // Passenger seat + driver.
+  ctx.fillStyle = "#ffd166";
+  ctx.beginPath(); ctx.arc(0, -14, 9, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#ef476f";
+  ctx.beginPath(); ctx.arc(0, 22, 10, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#118ab2";
+  ctx.fillRect(-8, 30, 16, 12);
+  // White outline so the becak reads against dark cars.
+  ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 3;
+  roundRect(-34, -44, 68, 88, 10); ctx.stroke();
+  // Handlebars.
+  ctx.strokeStyle = "#ddd"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(-14, 18); ctx.lineTo(-20, 8); ctx.moveTo(14, 18); ctx.lineTo(20, 8); ctx.stroke();
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawHUD() {
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  roundRect(14, 14, 250, 84, 12); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  ctx.font = "bold 34px monospace";
+  ctx.fillText("SCORE " + score, 28, 52);
+  ctx.font = "20px monospace";
+  ctx.fillStyle = "#ffe66d";
+  ctx.fillText("passengers " + picked + "   " + Math.floor(dist / 50) + "m", 28, 82);
+  if (flash > 0) {
+    flash--;
+    ctx.fillStyle = "rgba(255,230,109," + (flash / 24) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function drawOver() {
+  ctx.fillStyle = "rgba(0,0,0,0.65)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.font = "bold 52px monospace";
+  ctx.fillText("CRASH!", W / 2, H / 2 - 60);
+  ctx.font = "30px monospace";
+  ctx.fillText("Score: " + score, W / 2, H / 2);
+  ctx.fillText("Passengers: " + picked, W / 2, H / 2 + 44);
+  ctx.font = "22px monospace";
+  ctx.fillStyle = "#ffe66d";
+  ctx.fillText("Press R to ride again", W / 2, H / 2 + 110);
+}
+
+function frame() {
+  if (state === "play") {
+    // ?slow=N runs the game at 1/N speed (used only to record smooth
+    // footage: CDP screenshots take ~160ms each, so the game is slowed
+    // to match the capture rate). Normal play is always slow=1.
+    acc += 1 / SLOW;
+    while (acc >= 1) { update(); acc -= 1; }
+  }
+  drawRoad();
+  for (var i = 0; i < coins.length; i++) drawCoin(coins[i]);
+  for (var j = 0; j < passengers.length; j++) drawPassenger(passengers[j]);
+  for (var k = 0; k < cars.length; k++) drawCar(cars[k]);
+  drawBecak();
+  drawHUD();
+  if (state === "over") drawOver();
+  if (state === "play" || demo) requestAnimationFrame(frame);
+}
+
+var demo = new URLSearchParams(location.search).get("demo") === "1";
+var SLOW = parseFloat(new URLSearchParams(location.search).get("slow") || "1") || 1;
+var acc = 0;
+
+window.addEventListener("keydown", function (e) {
+  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "].indexOf(e.key) >= 0) e.preventDefault();
+  keys[e.key] = true;
+  if ((e.key === "r" || e.key === "R") && state === "over") {
+    cars = []; passengers = []; coins = [];
+    score = 0; picked = 0; dist = 0; speed = 4.2; tick = 0;
+    becak.x = LANES[1]; becak.y = H - 190; becak.vx = 0; becak.vy = 0;
+    state = "play";
+    requestAnimationFrame(frame);
+  }
+});
+window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+// Title splash on the canvas for the first frames.
+ctx.fillStyle = "#101418";
+ctx.fillRect(0, 0, W, H);
+ctx.fillStyle = "#ffe66d";
+ctx.textAlign = "center";
+ctx.font = "bold 64px monospace";
+ctx.fillText("BECAK", W / 2, H / 2 - 90);
+ctx.fillText("RUSH", W / 2, H / 2 - 20);
+ctx.fillStyle = "#fff";
+ctx.font = "24px monospace";
+ctx.fillText("Jakarta traffic. One becak.", W / 2, H / 2 + 40);
+ctx.fillText("Dodge cars. Pick up riders.", W / 2, H / 2 + 76);
+ctx.fillStyle = "#4ecdc4";
+ctx.font = "bold 26px monospace";
+ctx.fillText("Arrow keys to ride", W / 2, H / 2 + 140);
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
